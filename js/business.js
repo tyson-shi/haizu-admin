@@ -1,7 +1,7 @@
 /* ============================================================
    PS游戏机租赁平台 — 管理端业务模块（高保真）
    基于 plan_ps_rental.md 阶段六「管理与运营后台」：
-   商家端 9 模块 + 平台端 8 模块，全部以 mock 数据打通流程
+   商家端 9 模块 + 平台端 7 模块，全部以 mock 数据打通流程
    依赖 app.js 暴露的 window.RY
    ============================================================ */
 (function () {
@@ -13,9 +13,10 @@
   const K = {
     spu: 'ps_spu', sku: 'ps_sku', inst: 'ps_inst', order: 'ps_order',
     skuAttr: 'ps_sku_attr', skuVal: 'ps_sku_val',
-    merchant: 'ps_merchant', coupon: 'ps_coupon', credit: 'ps_credit',
-    settle: 'ps_settle', ticket: 'ps_ticket', finance: 'ps_finance', config: 'ps_config',
+    merchant: 'ps_merchant', coupon: 'ps_coupon',
+    settle: 'ps_settle', ticket: 'ps_ticket', finance: 'ps_finance',     config: 'ps_config',
     onboard: 'ps_onboard',
+    user: 'ps_user', address: 'ps_address',
   };
   const seed = (k, d) => { if (!localStorage.getItem(k)) localStorage.setItem(k, JSON.stringify(d)); return JSON.parse(localStorage.getItem(k)); };
   const save = (k, d) => localStorage.setItem(k, JSON.stringify(d));
@@ -38,39 +39,29 @@
   }
   // 信用分影响押金率（BE-2.1 实时算价「信用分×押金比例动态计算」/ BE-4.10 信用分影响规则应用「押金率」）
   // 按 userName 查信用等级 → 取该等级押金率 → 实际押金；rate=0 即免押
+  // 信用免押：依赖支付宝芝麻信用分（BE-1.4 授权同步分数快照），平台不自维护信用分。
+  // 达到免押阈值即免押（纯信用免押，不冻结）；未达阈值则按全额押金/预授权冻结处理（BE-2.1）。
   function calcDeposit(userName, baseDeposit) {
-    const cfg = (JSON.parse(localStorage.getItem(K.config)).credit || {}).depositRate || {};
-    const u = (JSON.parse(localStorage.getItem(K.credit)) || []).find((x) => x.userName === userName);
-    const level = u ? u.level : '一般';
-    const rate = (cfg[level] != null) ? cfg[level] : 1;
+    const cfg = (JSON.parse(localStorage.getItem(K.config)).credit) || {};
+    const threshold = (cfg.threshold != null) ? cfg.threshold : 650;
+    const u = (JSON.parse(localStorage.getItem(K.user)) || []).find((x) => x.userName === userName);
+    const score = u && u.zhimaScore != null ? u.zhimaScore : 0;
+    const authorized = u ? !!u.authorized : false;
+    const free = authorized && score >= threshold;
+    const rate = free ? 0 : 1;
     const actual = Math.round((baseDeposit || 0) * rate);
-    return { level, score: u ? u.score : null, rate, actual, free: rate === 0 };
+    return { score, threshold, authorized, free, rate, actual };
   }
 
-  /* 日租金模型：每个 SKU（属性组合）有自身的基础日租金 price；
-     租期只作为「折扣系数」叠加——选完 SKU 才定日租金，租越久折扣越大。
-     折扣规则存于 K.config.rentDiscount（可在系统配置页调整），与押金率同级。 */
+  /* 日租金模型（BIZ_VER=11）：价格完全由商户在 SKU（属性组合）上设定，平台不维护任何租期折扣/档位结构。
+     每个 SKU 仅有一个基础日租金 price（元/天），C 端选租期(天数)仅作为租赁时长，总价 = price × 天数；
+     若商户希望不同租期不同价，自行用 SKU 属性(如再加一个「租期」属性维度)拆出多个 SKU 组合即可。 */
   const RENT_OPTS = [7, 30, 90, 180, 365];
-  const DEFAULT_DISCOUNT = [
-    { min: 1, max: 7, rate: 1.0 },
-    { min: 8, max: 30, rate: 0.85 },
-    { min: 31, max: 90, rate: 0.7 },
-    { min: 91, max: 9999, rate: 0.6 },
-  ];
-  // 取租期折扣系数：优先用系统配置，回落默认
-  function rentDiscountOf(days) {
-    const cfg = JSON.parse(localStorage.getItem(K.config)) || {};
-    const tiers = (cfg.rentDiscount && cfg.rentDiscount.length) ? cfg.rentDiscount : DEFAULT_DISCOUNT;
-    const d = Math.max(1, days || 1);
-    const t = tiers.find((x) => d >= x.min && d <= x.max) || tiers[tiers.length - 1];
-    return t ? t.rate : 1;
+  // 某 SKU 的每日单价 = 该 SKU 自身设定的基础日租金（与租期天数无关，平台不做任何折算）
+  function skuDayRate(sku, days) {
+    return sku ? (sku.price || 0) : 0;
   }
-  // 当日单价 = SKU 基础日租(price) × 租期折扣系数
-  function calcDayRate(sku, days) {
-    const base = sku.price || 0;
-    return Math.round(base * rentDiscountOf(days));
-  }
-  // SPU 起租价 = 其下所有 SKU 基础日租的最小值（未折扣档）
+  // SPU 起租价 = 其下所有 SKU 基础日租的最小值
   function spuBasePrice(spuId) {
     const list = JSON.parse(localStorage.getItem(K.sku)).filter((x) => x.spuId === spuId);
     if (!list.length) return null;
@@ -78,7 +69,7 @@
   }
 
   /* 数据版本：schema 变化时递增，自动清掉旧业务数据重灌，避免 stale localStorage 造成交互失效 */
-  const BIZ_VER = 7;
+  const BIZ_VER = 11;
   if (localStorage.getItem('ps_biz_ver') !== String(BIZ_VER)) {
     Object.values(K).forEach((k) => localStorage.removeItem(k));
     localStorage.setItem('ps_biz_ver', String(BIZ_VER));
@@ -105,7 +96,7 @@
     { id: 7, attrId: 4, value: '无色', sort: 1 },
     { id: 8, attrId: 4, value: '黑色', sort: 2 },
   ]);
-  // SKU = 各属性选一个值（套餐×成色等）；日租金 price 为该「属性组合」自身的基础日租（元/天）
+  // SKU = 各属性选一个值（套餐×成色等）；price 为该「属性组合」自身的基础日租金（元/天），由商户自定，平台不做任何折算
   const skus = seed(K.sku, [
     { id: 1, spuId: 1, spuName: 'PlayStation 5 光驱版', attrs: [{ attrId: 1, attrName: '套餐', valueId: 1, value: '标配' }, { attrId: 3, attrName: '成色', valueId: 5, value: '95新' }], price: 30, deposit: 2000 },
     { id: 2, spuId: 1, spuName: 'PlayStation 5 光驱版', attrs: [{ attrId: 1, attrName: '套餐', valueId: 1, value: '标配' }, { attrId: 3, attrName: '成色', valueId: 6, value: '99新' }], price: 32, deposit: 2000 },
@@ -135,11 +126,27 @@
     { id: 1, name: '新客立减20', type: '满减', amount: 20, threshold: 100, total: 500, used: 320, validFrom: '2026-07-01', validTo: '2026-08-31', status: '进行中' },
     { id: 2, name: '长租9折', type: '折扣', amount: 9, threshold: 0, total: 200, used: 60, validFrom: '2026-07-01', validTo: '2026-12-31', status: '进行中' },
   ]);
-  seed(K.credit, [
-    { id: 1, userName: '王先生', score: 780, level: '优秀', record: '2026-07-20 按时归还 +5' },
-    { id: 2, userName: '李女士', score: 620, level: '良好', record: '2026-07-22 续租 +3' },
-    { id: 3, userName: '张先生', score: 480, level: '一般', record: '2026-07-18 逾期 -20' },
-    { id: 4, userName: '赵女士', score: 350, level: '较差', record: '2026-07-25 设备损坏 -30' },
+  // 注意：信用分依赖支付宝芝麻信用（BE-1.4 授权同步分数快照），平台不自维护。
+  // 分数快照随用户存储于 ps_user（zhimaScore / authorized / zhimaSyncTime），不再单独建表。
+  // C 端小程序用户（支付宝小程序注册用户，平台端运营管理）。
+  // 信用分来自芝麻信用授权同步快照：zhimaScore（分数）/ authorized（是否授权）/ zhimaSyncTime（同步时间）
+  seed(K.user, [
+    { id: 1, userName: '王先生', nickname: '老王玩主机', phone: '13800001001', regTime: '2026-03-12 09:30', status: '正常', defaultAddrId: 1, zhimaScore: 780, authorized: true, zhimaSyncTime: '2026-07-20 09:30' },
+    { id: 2, userName: '李女士', nickname: '莉莉', phone: '13800001002', regTime: '2026-04-02 14:10', status: '正常', defaultAddrId: 3, zhimaScore: 620, authorized: true, zhimaSyncTime: '2026-07-22 14:10' },
+    { id: 3, userName: '张先生', nickname: '租机达人', phone: '13800001003', regTime: '2026-02-20 11:00', status: '正常', defaultAddrId: 5, zhimaScore: 480, authorized: true, zhimaSyncTime: '2026-07-18 11:00' },
+    { id: 4, userName: '赵女士', nickname: '小赵', phone: '13800001004', regTime: '2026-05-18 16:45', status: '受限', defaultAddrId: 7, zhimaScore: 350, authorized: true, zhimaSyncTime: '2026-05-18 16:45' },
+    { id: 5, userName: '陈先生', nickname: '大陈', phone: '13800001005', regTime: '2026-06-01 08:20', status: '正常', defaultAddrId: 9, zhimaScore: 705, authorized: true, zhimaSyncTime: '2026-06-01 08:20' },
+    { id: 6, userName: '刘女士', nickname: '刘刘', phone: '13800001006', regTime: '2026-06-15 19:05', status: '已注销', defaultAddrId: 11, zhimaScore: null, authorized: false, zhimaSyncTime: '' },
+  ]);
+  // 收货地址（BE-1.6 user_address）：归属 C 端用户，平台端可管理
+  seed(K.address, [
+    { id: 1, userId: 1, userName: '王先生', name: '王建国', phone: '13800001001', province: '上海市', city: '上海市', district: '浦东新区', detail: '张江路 88 弄 12 号 1601 室', isDefault: true },
+    { id: 2, userId: 1, userName: '王先生', name: '王建国', phone: '13800001001', province: '江苏省', city: '苏州市', district: '工业园区', detail: '星湖街 200 号 5 栋 302', isDefault: false },
+    { id: 3, userId: 2, userName: '李女士', name: '李娜', phone: '13800001002', province: '北京市', city: '北京市', district: '朝阳区', detail: '建国路 99 号 SOHO 现代城 B 座 2208', isDefault: true },
+    { id: 5, userId: 3, userName: '张先生', name: '张伟', phone: '13800001003', province: '广东省', city: '深圳市', district: '南山区', detail: '科技园南区 科苑路 15 号 3 单元', isDefault: true },
+    { id: 7, userId: 4, userName: '赵女士', name: '赵敏', phone: '13800001004', province: '浙江省', city: '杭州市', district: '西湖区', detail: '文三路 478 号 华星时代广场 901', isDefault: true },
+    { id: 9, userId: 5, userName: '陈先生', name: '陈强', phone: '13800001005', province: '四川省', city: '成都市', district: '高新区', detail: '天府大道 966 号 天府软件园 C 区 7 栋', isDefault: true },
+    { id: 11, userId: 6, userName: '刘女士', name: '刘洋', phone: '13800001006', province: '湖北省', city: '武汉市', district: '洪山区', detail: '光谷大道 77 号 光谷世达广场 1802', isDefault: true },
   ]);
   seed(K.settle, [
     { id: 1, merchant: '乐玩游戏租借', period: '2026-W29', orderCount: 18, amount: 4320, commission: 432, payable: 3888, status: '待审核' },
@@ -158,8 +165,7 @@
     device: { maxRentDays: 365, depositMode: '预授权冻结', overdueRate: 2 },
     order: { autoCloseMin: 30, autoConfirmDay: 7 },
     payment: { alipay: '开启', wechat: '开启' },
-    credit: { levels: '优秀/良好/一般/较差', repairRule: '连续3次正常 +20', depositRate: { 优秀: 0, 良好: 0.5, 一般: 1, 较差: 1 } },
-    rentDiscount: DEFAULT_DISCOUNT,
+    credit: { threshold: 650, freeMode: '纯信用免押', unpaidMode: '预授权冻结', authHint: '用户需在支付宝内授权芝麻信用，平台同步分数快照用于免押判定（不自维护信用分）' },
     settle: { cycle: '每周一', commissionRate: 10 },
   });
   seed(K.onboard, { status: 'none' }); // 商家入驻状态：none/待审核/已驳回/已通过
@@ -268,7 +274,7 @@
     } else if (devTab === 'sku') {
       const spuMap = Object.fromEntries(JSON.parse(localStorage.getItem(K.spu)).map((s) => [s.id, s.name]));
       const rows = JSON.parse(localStorage.getItem(K.sku)).map((s) => `<tr><td>${s.id}</td><td>${spuMap[s.spuId] || s.spuName}</td><td>${skuAttrText(s)}</td><td>¥${s.price}/天起</td><td>¥${s.deposit}</td><td class="op"><a data-e="${s.id}">编辑</a><a class="danger" data-d="${s.id}">删除</a></td></tr>`).join('');
-      root.appendChild(tableCard(['ID', '所属SPU', '规格属性', '价格', '押金', '操作'], rows || `<tr><td colspan="6" class="empty">暂无 SKU，请先在 SPU 下「商品示例」中新增</td></tr>`));
+      root.appendChild(tableCard(['ID', '所属SPU', '规格属性', '起租价', '押金', '操作'], rows || `<tr><td colspan="6" class="empty">暂无 SKU，请先在 SPU 下「商品示例」中新增</td></tr>`));
       $$('[data-e]', root).forEach((a) => a.onclick = () => openSkuForm(+a.dataset.e, null));
       $$('[data-d]', root).forEach((a) => a.onclick = () => { if (!confirm('确认删除该 SKU？')) return; const l = JSON.parse(localStorage.getItem(K.sku)).filter((x) => x.id != a.dataset.d); save(K.sku, l); toast('删除成功'); RY.rerender(); });
     } else {
@@ -308,18 +314,8 @@
       <div class="form-item"><label>所属 SPU *</label><select id="k-spu">${spus.map((s) => `<option value="${s.id}" ${s.id == selId ? 'selected' : ''}>${s.name}</option>`).join('')}</select></div>
       <div class="sub-title" style="margin:6px 0 4px">规格属性 <span style="color:#999;font-weight:400;font-size:12px">（按 SPU 绑定的属性动态生成，数据来自 sku_attribute / sku_attribute_value 两张表）</span></div>
       <div id="k-attrs"></div>
-      <div class="form-item" style="margin-top:10px"><label>基础日租金(元/天) *</label><input id="k-price" type="number" value="${sku ? sku.price : 30}"><span class="hint" style="color:#999;font-size:12px">该「属性组合」自身的日租金；租期折扣在系统配置设置，长租更便宜</span></div>
-      <div id="k-dp-preview" style="margin-top:8px;font-size:12px;color:#1ab394"></div>
+      <div class="form-item" style="margin-top:10px"><label>起租价(元/天) *</label><input id="k-price" type="number" value="${sku ? sku.price : 30}"><span class="hint" style="color:#999;font-size:12px">该「属性组合」自身的日租金，由商户自定；平台不做任何租期折算</span></div>
       <div class="form-item" style="margin-top:12px"><label>押金(元)</label><input id="k-dep" type="number" value="${sku ? sku.deposit : 2000}"></div>`);
-
-    function renderDpPreview() {
-      const base = +$('#k-price', body).value || 0;
-      const cfg = JSON.parse(localStorage.getItem(K.config)) || {};
-      const tiers = (cfg.rentDiscount && cfg.rentDiscount.length) ? cfg.rentDiscount : DEFAULT_DISCOUNT;
-      $('#k-dp-preview', body).innerHTML = base ? '租期折扣预览：' + tiers.map((t) => `${t.min}-${t.max === 9999 ? '∞' : t.max}天 ¥${Math.round(base * t.rate)}/天`).join(' · ') : '';
-    }
-    $('#k-price', body).oninput = renderDpPreview;
-    renderDpPreview();
 
     function renderAttrs(spuId) {
       const spu = spus.find((s) => s.id == spuId);
@@ -391,7 +387,7 @@
         <div class="prod-sku-label">选择规格与租期：</div>
         <div id="pp-attrs" class="prod-attrs"></div>
         <div class="prod-rent" id="pp-rent" style="margin-top:10px"></div>
-        <div class="prod-note">↑ 商品示例（C 端视角）。规格选项由 SKU 属性表动态生成（套餐/成色），匹配到某「属性组合(SKU)」后取其基础日租金，再按所选租期叠加折扣系数（租越久折扣越大）；「可租设备」为本 SPU 在库物理设备数。</div>
+        <div class="prod-note">↑ 商品示例（C 端视角）。规格选项由 SKU 属性表动态生成（套餐/成色），匹配到某「属性组合(SKU)」后取其基础日租金；租期仅是租赁时长（总价=日租×天数），价格完全由商户在 SKU 上设定，平台不做任何折算；「可租设备」为本 SPU 在库物理设备数。</div>
       </div>
       <div class="prod-meta">
         <div class="sub-tabs">
@@ -425,11 +421,9 @@
         $$('.av-chip', host).forEach((b) => b.classList.toggle('on', sel[+b.dataset.attr] === +b.dataset.vid));
         const s = findSkuBySel(id, sel);
         if (!s) { $('#pp-price', body).innerHTML = '该组合暂未开放，请调整规格'; return; }
-        const base = s.price;
-        const rate = calcDayRate(s, sel.days);
+        const rate = skuDayRate(s, sel.days);
         const total = rate * sel.days;
-        const dpct = Math.round(rentDiscountOf(sel.days) * 100);
-        $('#pp-price', body).innerHTML = `基础 ¥${base}/天 · 选 ${sel.days} 天享 <b>${dpct}折</b> → <b style="color:#1ab394">¥${rate}/天</b> · 共 <b>¥${total}</b> · 押金 ¥${s.deposit} · 可租 <b>${sp.stock}</b> 台`;
+        $('#pp-price', body).innerHTML = `¥${rate}/天 · 租 ${sel.days} 天共 <b>¥${total}</b> · 押金 ¥${s.deposit} · 可租 <b>${sp.stock}</b> 台`;
       }
       $$('.av-chip', host).forEach((b) => b.onclick = () => { sel[+b.dataset.attr] = +b.dataset.vid; paint(); });
       renderRent(); paint();
@@ -570,8 +564,22 @@
     const q = ordQuery;
     if (ordTab !== 'all') l = l.filter((x) => x.status === ordTab);
     if (q) l = l.filter((x) => x.orderNo.includes(q) || x.userName.includes(q));
-    body.innerHTML = l.length ? l.map((o) => { const dp = calcDeposit(o.userName, o.deposit); return `<tr><td>${o.orderNo}</td><td>${o.userName}</td><td>${o.spuName}</td><td>${o.rentDays}天<br><span style="color:#999;font-size:11px">${o.startDate}~${o.endDate}</span></td><td>¥${o.amount}<br><span style="color:#999;font-size:11px">${dp.free ? '✅ 信用免押' : '押金¥' + dp.actual}</span></td><td>${orderStatusTag(o.status)}</td><td>${o.createTime}</td><td class="op"><a data-v="${o.id}">详情</a></td></tr>`; }).join('') : `<tr><td colspan="8" class="empty">暂无数据</td></tr>`;
+    body.innerHTML = l.length ? l.map((o) => {
+      const dp = calcDeposit(o.userName, o.deposit);
+      const tk = JSON.parse(localStorage.getItem(K.ticket)).filter((t) => t.orderNo === o.orderNo);
+      const acts = orderListActions(o, tk);
+      const actHtml = `<a data-v="${o.id}">详情</a>` + acts.map(([label, cls, kind]) => ` <a data-act="${kind}" data-id="${o.id}"${cls === 'btn-danger' ? ' class="danger"' : ''}>${label}</a>`).join('');
+      return `<tr><td>${o.orderNo}</td><td>${o.userName}</td><td>${o.spuName}</td><td>${o.rentDays}天<br><span style="color:#999;font-size:11px">${o.startDate}~${o.endDate}</span></td><td>¥${o.amount}<br><span style="color:#999;font-size:11px">${dp.free ? '✅ 信用免押' : '押金¥' + dp.actual}</span></td><td>${orderStatusTag(o.status)}</td><td>${o.createTime}</td><td class="op">${actHtml}</td></tr>`;
+    }).join('') : `<tr><td colspan="8" class="empty">暂无数据</td></tr>`;
     $$('[data-v]', body).forEach((a) => a.onclick = () => openOrderDetail(+a.dataset.v));
+    $$('[data-act]', body).forEach((a) => a.onclick = () => {
+      const kind = a.dataset.act, id = +a.dataset.id;
+      if (kind === 'ship') openShipModal(id);
+      else if (kind === 'inspect') openInspectModal(id);
+      else if (kind === 'logi') { const o = JSON.parse(localStorage.getItem(K.order)).find((x) => x.id == id); toast(`物流：${(o.logistics && o.logistics.company) || '顺丰速运'} ${o.logistics && o.logistics.no || 'SF1234567890'}（SN ${o.logistics && o.logistics.sn || '—'}）`, 'info'); }
+      else if (kind === 'ticket') { aftersaleInitTab = 'ticket'; RY.openTab('/biz/aftersale'); }
+      else if (kind === 'cancel') cancelOrder(id);
+    });
   }
   function openOrderDetail(id) {
     const o = JSON.parse(localStorage.getItem(K.order)).find((x) => x.id == id);
@@ -581,10 +589,10 @@
     const tickets = JSON.parse(localStorage.getItem(K.ticket)).filter((t) => t.orderNo === o.orderNo);
     // 商家侧处理动作：按订单状态给出，不替用户发起续租/买断/归还
     const actBtns = [];
-    if (o.status === '待发货') actBtns.push(['发货', 'btn-success', 'ship']);
+    if (o.status === '待发货') { actBtns.push(['发货', 'btn-success', 'ship']); actBtns.push(['取消', 'btn-danger', 'cancel']); }
     else if (o.status === '待归还') actBtns.push(['发起归还检查', 'btn-primary', 'inspect']);
     else if (o.status === '租赁中') actBtns.push(['查看物流', 'btn', 'logi']);
-    else if (o.status === '待支付' || o.status === '已支付') actBtns.push(['hint']);
+    else if (o.status === '待支付' || o.status === '已支付') actBtns.push(['取消', 'btn-danger', 'cancel']);
     else if (o.status === '已完成') actBtns.push(['done']);
     if (tickets.some((t) => t.status !== '已解决')) actBtns.push(['处理关联工单', 'btn', 'ticket']);
     const body = el(`<div>
@@ -596,8 +604,8 @@
         <div class="form-item"><label>租期</label><input value="${o.rentDays}天（${o.startDate} ~ ${o.endDate}）" disabled></div></div>
       <div class="form-row"><div class="form-item"><label>租金</label><input value="¥${o.amount}" disabled></div>
         <div class="form-item"><label>押金 ${d.free ? '<span class="tag tag-green" style="font-size:11px">信用免押</span>' : ''}</label><input value="${d.free ? '¥0（已免押）' : '¥' + d.actual}" disabled></div></div>
-      <div class="form-row"><div class="form-item"><label>用户信用</label><input value="${d.level}${d.score != null ? '（' + d.score + '分）' : ''}" disabled></div>
-        <div class="form-item"><label>押金率</label><input value="${(d.rate * 100).toFixed(0)}%（按信用等级）" disabled></div></div>
+      <div class="form-row"><div class="form-item"><label>芝麻信用</label><input value="${d.authorized ? '芝麻分' + d.score + (d.free ? ' · 免押' : ' · 需押金/冻结') : '未授权芝麻'}" disabled></div>
+        <div class="form-item"><label>免押阈值</label><input value="${d.threshold}" disabled></div></div>
       ${o.logistics ? `<div class="form-item"><label>物流</label><input value="${(o.logistics.company || '')} ${o.logistics.no || ''}（SN ${o.logistics.sn || ''}）" disabled></div>` : ''}
       <div class="chart-title" style="margin-top:6px">状态时间线</div>
       <div class="timeline">${st.map((s, i) => `<div class="tl-item" style="${i <= idx ? '' : 'opacity:.4'}"><b style="color:${i === idx ? '#1ab394' : '#333'}">${s}</b>${i === idx ? ' · 当前' : ''}</div>`).join('')}</div>
@@ -621,6 +629,7 @@
       else if (kind === 'inspect') { m.close(); openInspectModal(id); }
       else if (kind === 'logi') { toast(`物流：${(o.logistics && o.logistics.company) || '顺丰速运'} ${o.logistics && o.logistics.no || 'SF1234567890'}（SN ${o.logistics && o.logistics.sn || '—'}）`, 'info'); }
       else if (kind === 'ticket') { m.close(); aftersaleInitTab = 'ticket'; RY.openTab('/biz/aftersale'); }
+      else if (kind === 'cancel') { m.close(); cancelOrder(id); }
     });
   }
 
@@ -647,6 +656,28 @@
       save(K.order, l);
       const ins = JSON.parse(localStorage.getItem(K.inst)); const ii = ins.find((x) => x.sn === sn); if (ii) { ii.status = '租赁中'; save(K.inst, ins); }
       close(); toast(`已发货：${sn}`, 'success'); RY.rerender();
+    } });
+  }
+
+  // 列表操作列：按订单状态给出触发按钮
+  function orderListActions(o, tickets) {
+    const acts = [];
+    if (o.status === '待发货') { acts.push(['发货', 'btn-success', 'ship']); acts.push(['取消', 'btn-danger', 'cancel']); }
+    else if (o.status === '待归还') acts.push(['发起归还检查', 'btn-primary', 'inspect']);
+    else if (o.status === '租赁中') acts.push(['查看物流', 'btn', 'logi']);
+    else if (o.status === '待支付' || o.status === '已支付') acts.push(['取消', 'btn-danger', 'cancel']);
+    if (tickets && tickets.some((t) => t.status !== '已解决')) acts.push(['处理工单', 'btn', 'ticket']);
+    return acts;
+  }
+  // 取消订单（原型演示：置为「已取消」，不触发真实退款）
+  function cancelOrder(id) {
+    const o = JSON.parse(localStorage.getItem(K.order)).find((x) => x.id == id);
+    const body = el(`<div class="form-item"><label>取消原因（选填）</label><input id="cn-reason" placeholder="如：用户重复下单 / 库存不足"></div>
+      <div style="font-size:12px;color:#999;margin-top:6px">取消后订单状态置为「已取消」并进入对应 Tab；原型中为演示，不触发真实退款流程。</div>`);
+    openModal({ title: `取消订单 · ${o.orderNo}`, width: 480, body, okText: '确认取消', onOk: (close) => {
+      const l = JSON.parse(localStorage.getItem(K.order)); const t = l.find((x) => x.id == id);
+      t.status = '已取消'; const r = $('#cn-reason', body).value.trim(); if (r) t.cancelReason = r;
+      save(K.order, l); close(); toast('订单已取消', 'success'); RY.rerender();
     } });
   }
 
@@ -772,37 +803,7 @@
     $('#cp-send', c).onclick = () => toast('已向目标用户批量发放优惠券', 'success');
   });
 
-  /* ============================================================
-     平台端 · 信用管理
-     ============================================================ */
-  registerView('/biz/platform/credit', '信用管理', (c) => {
-    c.appendChild(el(`<div class="page-head"><div class="page-title">信用管理（平台端）</div><div><button class="btn btn-primary" id="cr-save">保存规则</button></div></div>`));
-    const cfg = JSON.parse(localStorage.getItem(K.config)).credit;
-    const lvArr = (cfg.levels || '优秀/良好/一般/较差').split('/');
-    const ruleCard = el(`<div class="card"><div class="chart-title">信用等级 · 押金率规则</div>
-      <div style="font-size:12px;color:#999;margin-bottom:10px">依据 BE-2.1 / BE-4.10：信用分越高押金率越低，押金率为 0 的等级即「免押金」。</div>
-      <div class="form-row" id="cr-rate"></div>
-      <div style="font-size:12px;color:#999;margin-top:10px">信用修复：${cfg.repairRule || '连续3次正常 +20'}</div></div>`);
-    c.appendChild(ruleCard);
-    const rateRow = $('#cr-rate', ruleCard);
-    lvArr.forEach((lv) => {
-      const r = (cfg.depositRate && cfg.depositRate[lv] != null) ? cfg.depositRate[lv] : 1;
-      rateRow.appendChild(el(`<div class="form-item"><label>${lv}${r === 0 ? '（免押）' : ''}</label><input id="cr-${lv}" type="number" step="0.1" min="0" max="1" value="${r}"></div>`));
-    });
-    $('#cr-save', c).onclick = () => {
-      const cfg2 = JSON.parse(localStorage.getItem(K.config));
-      cfg2.credit.depositRate = {};
-      lvArr.forEach((lv) => { cfg2.credit.depositRate[lv] = Math.max(0, +$('#cr-' + lv, c).value || 0); });
-      save(K.config, cfg2);
-      toast('押金率规则已保存', 'success'); RY.rerender();
-    };
-    const rates = (JSON.parse(localStorage.getItem(K.config)).credit.depositRate) || {};
-    const rows = JSON.parse(localStorage.getItem(K.credit)).map((u) => {
-      const rate = (rates[u.level] != null) ? rates[u.level] : 1;
-      return `<tr><td>${u.userName}</td><td><b style="font-size:15px;color:${u.level === '优秀' ? '#1ab394' : u.level === '较差' ? '#f56c6c' : '#409eff'}">${u.score}</b></td><td>${tag(u.level, u.level === '优秀' ? 'tag-green' : u.level === '较差' ? 'tag-red' : 'tag-blue')}</td><td>${rate === 0 ? '<span class="tag tag-green">免押</span>' : (rate * 100).toFixed(0) + '%'}</td><td>${u.record}</td><td class="op"><a>查看记录</a></td></tr>`;
-    }).join('');
-    c.appendChild(tableCard(['用户', '信用分', '等级', '押金率', '最近记录', '操作'], rows));
-  });
+  // 信用管理已并入「系统配置」：芝麻信用接入配置（免押阈值/达标方式/未达标处理/授权说明 + 免押判定预览）统一在 /biz/platform/config 的「芝麻信用接入配置」组维护
 
   /* ============================================================
      平台端 · 结算审核
@@ -840,38 +841,166 @@
     const cfg = JSON.parse(localStorage.getItem(K.config));
     const groups = [['设备', cfg.device], ['订单', cfg.order], ['支付', cfg.payment], ['信用', cfg.credit], ['结算', cfg.settle]];
     groups.forEach(([g, obj]) => {
-      const card = el(`<div class="card"><div class="chart-title">${g}配置</div><div class="form-row" id="g-${g}"></div></div>`);
+      const isCredit = g === '信用';
+      const cardTitle = isCredit ? '芝麻信用接入配置' : (g + '配置');
+      const card = el(`<div class="card"><div class="chart-title">${cardTitle}</div>${isCredit ? '<div style="font-size:12px;color:#999;margin-bottom:10px">依据 BE-1.4：平台不自维护信用分，用户授权支付宝芝麻信用后同步分数快照；达到免押阈值即免押金（BE-2.1）。</div>' : ''}<div class="form-row" id="g-${g}"></div></div>`);
       const row = $('#g-' + g, card);
-      if (g === '信用') {
-        row.appendChild(el(`<div class="form-item"><label>信用等级</label><input id="cfg-levels" value="${obj.levels}"></div>`));
-        row.appendChild(el(`<div class="form-item"><label>信用修复</label><input id="cfg-repair" value="${obj.repairRule}"></div>`));
-        Object.entries(obj.depositRate || {}).forEach(([lv, r]) => row.appendChild(el(`<div class="form-item"><label>${lv}押金率</label><input id="cfg-rate-${lv}" type="number" step="0.1" min="0" max="1" value="${r}"></div>`)));
+      if (isCredit) {
+        row.appendChild(el(`<div class="form-item"><label>免押阈值(芝麻分)</label><input id="cfg-th" type="number" value="${obj.threshold}"></div>`));
+        row.appendChild(el(`<div class="form-item"><label>达标免押方式</label><input id="cfg-free" value="${obj.freeMode}"></div>`));
+        row.appendChild(el(`<div class="form-item"><label>未达标处理</label><input id="cfg-unpaid" value="${obj.unpaidMode}"></div>`));
+        row.appendChild(el(`<div class="form-item"><label>授权说明</label><input id="cfg-hint" value="${obj.authHint || ''}"></div>`));
       } else {
         Object.entries(obj).forEach(([k, v]) => row.appendChild(el(`<div class="form-item"><label>${k}</label><input value="${v}"></div>`)));
       }
       c.appendChild(card);
     });
-    // 租期折扣（独立卡片，按档位编辑折扣系数）
-    const rdCard = el(`<div class="card"><div class="chart-title">租期折扣（日租金 = SKU基础日租 × 折扣）</div><div id="g-rd"></div></div>`);
-    const rdRow = $('#g-rd', rdCard);
-    (cfg.rentDiscount || DEFAULT_DISCOUNT).forEach((t, i) => {
-      rdRow.appendChild(el(`<div class="form-item"><label>${t.min}-${t.max === 9999 ? '∞' : t.max}天 折扣</label><input id="cfg-rd-${i}" type="number" step="0.05" min="0.1" max="1" value="${t.rate}"></div>`));
-    });
-    c.appendChild(rdCard);
+    // 免押判定预览（由「信用管理」模块并入：实时显示已授权用户的免押结论）
+    const thC = (cfg.credit && cfg.credit.threshold != null) ? cfg.credit.threshold : 650;
+    const demoC = (JSON.parse(localStorage.getItem(K.user)) || []).filter((u) => u.authorized);
+    const rowsC = demoC.map((u) => `<tr><td>${u.nickname}(${u.userName})</td><td>${u.zhimaScore}</td><td>${u.zhimaScore >= thC ? '<span class="tag tag-green">免押</span>' : '<span class="tag tag-blue">需押金/冻结</span>'}</td></tr>`).join('');
+    c.appendChild(tableCard(['用户(已授权)', '芝麻分', `免押判定(阈值${thC})`], rowsC));
     $('#cfg-save', c).onclick = () => {
       const cfg2 = JSON.parse(localStorage.getItem(K.config));
-      cfg2.credit.levels = $('#cfg-levels', c).value;
-      cfg2.credit.repairRule = $('#cfg-repair', c).value;
-      const rates = {};
-      Object.keys(cfg2.credit.depositRate || {}).forEach((lv) => { rates[lv] = Math.max(0, +$('#cfg-rate-' + lv, c).value || 0); });
-      cfg2.credit.depositRate = rates;
-      const rd = cfg2.rentDiscount || DEFAULT_DISCOUNT.slice();
-      rd.forEach((t, i) => { t.rate = Math.max(0.1, Math.min(1, +$('#cfg-rd-' + i, c).value || 1)); });
-      cfg2.rentDiscount = rd;
+      cfg2.credit.threshold = Math.max(0, +$('#cfg-th', c).value || 650);
+      cfg2.credit.freeMode = $('#cfg-free', c).value;
+      cfg2.credit.unpaidMode = $('#cfg-unpaid', c).value;
+      cfg2.credit.authHint = $('#cfg-hint', c).value;
       save(K.config, cfg2);
       toast('系统配置已保存', 'success'); RY.rerender();
     };
   });
+
+  /* ============================================================
+     平台端 · 用户管理（支付宝小程序 C 端用户 + 地址管理）
+     ============================================================ */
+  function orderStatusCls(s) {
+    if (s === '租赁中' || s === '已完成') return 'tag-green';
+    if (s === '已取消' || s === '已驳回') return 'tag-red';
+    return 'tag-blue';
+  }
+  registerView('/biz/platform/user', '用户管理', (c) => {
+    c.appendChild(el(`<div class='page-head'><div class='page-title'>用户管理（平台端 · 支付宝小程序 C 端用户）</div><div><input id='um-search' placeholder='搜索昵称 / 用户名 / 手机号' style='width:220px;height:32px;border:1px solid #dcdfe6;border-radius:4px;padding:0 10px'></div></div>`));
+    c.appendChild(el(`<div id='um-wrap'></div>`));
+    const wrap = $('#um-wrap', c);
+    const render = () => {
+      const kw = ($('#um-search', c).value || '').trim().toLowerCase();
+      const users = JSON.parse(localStorage.getItem(K.user));
+      const cfg = JSON.parse(localStorage.getItem(K.config)).credit;
+      const th = (cfg && cfg.threshold != null) ? cfg.threshold : 650;
+      const list = users.filter((u) => !kw || (u.nickname || '').toLowerCase().includes(kw) || (u.userName || '').toLowerCase().includes(kw) || (u.phone || '').includes(kw));
+      const rows = list.map((u) => {
+        const addrN = JSON.parse(localStorage.getItem(K.address)).filter((a) => a.userId === u.id).length;
+        const score = u.zhimaScore != null ? u.zhimaScore : '—';
+        const free = u.authorized && u.zhimaScore != null && u.zhimaScore >= th;
+        const creditCell = score === '—' ? '未授权' : `<b style='color:${free ? '#1ab394' : '#409eff'}'>${score}</b> ${free ? '<span class=\'tag tag-green\'>免押</span>' : '<span class=\'tag tag-blue\'>需押金</span>'}`;
+        const stTag = u.status === '正常' ? 'tag-green' : u.status === '已注销' ? 'tag-red' : 'tag-blue';
+        return `<tr><td>${u.id}</td><td>${u.nickname}</td><td>${u.userName}</td><td>${u.phone}</td><td>${creditCell}</td><td>${u.regTime}</td><td>${tag(u.status, stTag)}</td><td class='op'><a data-v='${u.id}'>查看</a><a data-a='${u.id}'>地址(${addrN})</a></td></tr>`;
+      }).join('');
+      wrap.innerHTML = '';
+      wrap.appendChild(tableCard(['ID', '昵称', '用户名', '手机号', '信用', '注册时间', '状态', '操作'], rows));
+      const w2 = $('#um-wrap', c);
+      $$('[data-v]', w2).forEach((a) => a.onclick = () => openUserModal(+a.dataset.v, 'base'));
+      $$('[data-a]', w2).forEach((a) => a.onclick = () => openUserModal(+a.dataset.a, 'addr'));
+    };
+    render();
+    $('#um-search', c).oninput = render;
+  });
+
+  function openUserModal(id, initTab) {
+    const u = JSON.parse(localStorage.getItem(K.user)).find((x) => x.id === id);
+    if (!u) return;
+    const body = el(`<div>
+      <div class='seg' id='um-seg'>
+        <div class='seg-item on' data-t='base'>基本信息</div>
+        <div class='seg-item' data-t='credit'>信用</div>
+        <div class='seg-item' data-t='order'>我的订单</div>
+        <div class='seg-item' data-t='addr'>地址管理</div>
+      </div>
+      <div id='um-panel' style='margin-top:14px'></div>
+    </div>`);
+    openModal({ title: '用户详情 · ' + u.nickname + '（' + u.userName + '）', width: 780, body, okText: '关 闭', onOk: (close) => close() });
+    const panel = $('#um-panel', body);
+    const seg = $('#um-seg', body);
+    function paintAddr() {
+      const list = JSON.parse(localStorage.getItem(K.address)).filter((a) => a.userId === u.id);
+      const rows = list.map((a) => `<tr><td>${a.isDefault ? '<span class=\'tag tag-green\'>默认</span>' : ''}</td><td>${a.name}</td><td>${a.phone}</td><td>${a.province}${a.city}${a.district}${a.detail}</td><td class='op'><a data-e='${a.id}'>编辑</a>${a.isDefault ? '<span style=\'color:#bbb\'>默认</span>' : `<a data-dft='${a.id}'>设为默认</a>`}<a class='danger' data-del='${a.id}'>删除</a></td></tr>`).join('');
+      panel.innerHTML = '';
+      panel.appendChild(el(`<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:8px'><div style='font-size:13px;color:#999'>共 ${list.length} 条收货地址</div><button class='btn btn-primary btn-sm' id='um-add-addr'>＋ 新增地址</button></div>`));
+      panel.appendChild(tableCard(['', '收货人', '电话', '地址', '操作'], rows));
+      $('#um-add-addr', panel).onclick = () => openAddrModal(u, null, paintAddr);
+      $$('[data-e]', panel).forEach((a) => a.onclick = () => openAddrModal(u, +a.dataset.e, paintAddr));
+      $$('[data-dft]', panel).forEach((a) => a.onclick = () => {
+        const lid = +a.dataset.dft; const all = JSON.parse(localStorage.getItem(K.address));
+        all.forEach((x) => { if (x.userId === u.id) x.isDefault = (x.id === lid); });
+        save(K.address, all); u.defaultAddrId = lid;
+        const us = JSON.parse(localStorage.getItem(K.user)); const cur = us.find((x) => x.id === u.id); cur.defaultAddrId = lid; save(K.user, us);
+        toast('已设为默认地址'); paintAddr();
+      });
+      $$('[data-del]', panel).forEach((a) => a.onclick = () => {
+        const lid = +a.dataset.del; const all = JSON.parse(localStorage.getItem(K.address)).filter((x) => x.id !== lid); save(K.address, all); toast('地址已删除'); paintAddr();
+      });
+    }
+    function paintBase() {
+      const def = JSON.parse(localStorage.getItem(K.address)).find((a) => a.id === u.defaultAddrId);
+      panel.innerHTML = `<div class='form-row'><div class='form-item'><label>用户ID</label><input value='${u.id}' disabled></div><div class='form-item'><label>昵称</label><input value='${u.nickname}' disabled></div></div>
+      <div class='form-row'><div class='form-item'><label>用户名</label><input value='${u.userName}' disabled></div><div class='form-item'><label>手机号</label><input value='${u.phone}' disabled></div></div>
+      <div class='form-row'><div class='form-item'><label>注册时间</label><input value='${u.regTime}' disabled></div><div class='form-item'><label>状态</label><input value='${u.status}' disabled></div></div>
+      <div class='form-item' style='margin-top:6px'><label>默认收货地址</label><input value='${def ? def.province + def.city + def.district + def.detail + '（' + def.name + ' ' + def.phone + '）' : '未设置'}' disabled></div>`;
+    }
+    function paintCredit() {
+      const score = u.zhimaScore != null ? u.zhimaScore : null;
+      const cfg = JSON.parse(localStorage.getItem(K.config)).credit;
+      const th = (cfg && cfg.threshold != null) ? cfg.threshold : 650;
+      const free = u.authorized && score != null && score >= th;
+      if (!u.authorized || score == null) {
+        panel.innerHTML = '<div class=\'empty\'>该用户未授权芝麻信用，需付押金 / 预授权冻结</div>';
+        return;
+      }
+      panel.innerHTML = `<div class='form-row'><div class='form-item'><label>芝麻分</label><input value='${score}' disabled></div><div class='form-item'><label>免押阈值</label><input value='${th}' disabled></div></div>
+      <div class='form-row'><div class='form-item'><label>免押判定</label><input value='${free ? '达标 · 免押金' : '未达标 · 需押金'}' disabled></div><div class='form-item'><label>授权状态</label><input value='${u.authorized ? '已授权' : '未授权'}' disabled></div></div>
+      <div class='form-item' style='margin-top:6px'><label>规则说明</label><input value='平台不自维护信用分，依赖支付宝芝麻信用（BE-1.4）；达阈值即免押（BE-2.1）' disabled></div>`;
+    }
+    function paintOrder() {
+      const list = JSON.parse(localStorage.getItem(K.order)).filter((x) => x.userName === u.userName);
+      const rows = list.map((o) => `<tr><td>${o.orderNo}</td><td>${o.spuName}</td><td>${o.sku}</td><td>${o.rentDays}天</td><td>${tag(o.status, orderStatusCls(o.status))}</td><td>¥${o.amount}</td></tr>`).join('');
+      panel.innerHTML = '';
+      panel.appendChild(tableCard(['订单号', '商品', '规格', '租期', '状态', '金额'], rows));
+    }
+    const painters = { base: paintBase, credit: paintCredit, order: paintOrder, addr: paintAddr };
+    function switchTo(t) { $$('.seg-item', seg).forEach((b) => b.classList.toggle('on', b.dataset.t === t)); (painters[t] || paintBase)(); }
+    $$('.seg-item', seg).forEach((b) => b.onclick = () => switchTo(b.dataset.t));
+    switchTo(initTab || 'base');
+  }
+
+  function openAddrModal(u, addrId, after) {
+    const a = addrId ? JSON.parse(localStorage.getItem(K.address)).find((x) => x.id === addrId) : null;
+    const body = el(`<div>
+      <div class='form-item'><label>收货人</label><input id='ad-name' value='${a ? a.name : ''}'></div>
+      <div class='form-item'><label>电话</label><input id='ad-phone' value='${a ? a.phone : ''}'></div>
+      <div class='form-row'><div class='form-item'><label>省</label><input id='ad-prov' value='${a ? a.province : ''}'></div><div class='form-item'><label>市</label><input id='ad-city' value='${a ? a.city : ''}'></div><div class='form-item'><label>区</label><input id='ad-dist' value='${a ? a.district : ''}'></div></div>
+      <div class='form-item'><label>详细地址</label><input id='ad-detail' value='${a ? a.detail : ''}'></div>
+      <label style='font-size:13px;display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer'><input type='checkbox' id='ad-def' ${a ? (a.isDefault ? 'checked' : '') : (!addrId ? 'checked' : '')} style='width:auto'> 设为默认地址</label>
+    </div>`);
+    openModal({ title: a ? '编辑地址' : '新增地址', width: 480, body, onOk: (close) => {
+      const name = $('#ad-name', body).value.trim();
+      const phone = $('#ad-phone', body).value.trim();
+      const prov = $('#ad-prov', body).value.trim();
+      const city = $('#ad-city', body).value.trim();
+      const dist = $('#ad-dist', body).value.trim();
+      const detail = $('#ad-detail', body).value.trim();
+      const isDef = $('#ad-def', body).checked;
+      if (!name || !phone || !detail) { toast('请填写收货人、电话、详细地址', 'error'); return; }
+      const all = JSON.parse(localStorage.getItem(K.address));
+      let newId = addrId;
+      if (!addrId) { newId = gid(K.address); all.push({ id: newId, userId: u.id, userName: u.userName, name, phone, province: prov, city, district: dist, detail, isDefault: isDef }); }
+      else { const cur = all.find((x) => x.id === addrId); Object.assign(cur, { name, phone, province: prov, city, district: dist, detail, isDefault: isDef }); }
+      if (isDef) { all.forEach((x) => { if (x.userId === u.id) x.isDefault = (x.id === newId); }); u.defaultAddrId = newId; }
+      save(K.address, all);
+      const us = JSON.parse(localStorage.getItem(K.user)); const cu = us.find((x) => x.id === u.id); cu.defaultAddrId = u.defaultAddrId; save(K.user, us);
+      close(); toast(a ? '地址已更新' : '地址已新增', 'success'); if (after) after();
+    } });
+  }
 
   /* ============================================================
      商家入驻（申请 → 平台审核 闭环）
@@ -946,7 +1075,7 @@
       { title: '商家管理', path: '/biz/platform/merchant' },
       { title: '商品审核', path: '/biz/platform/goods-audit' },
       { title: '优惠券管理', path: '/biz/platform/coupon' },
-      { title: '信用管理', path: '/biz/platform/credit' },
+      { title: '用户管理', path: '/biz/platform/user' },
       { title: '结算审核', path: '/biz/platform/settle-audit' },
       { title: '统计分析', path: '/biz/platform/stats' },
       { title: '系统配置', path: '/biz/platform/config' },
