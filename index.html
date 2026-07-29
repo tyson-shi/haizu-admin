@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>若依管理系统 - RuoYi Admin</title>
+  <link rel="stylesheet" href="css/ruoyi.css" />
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="login-view" class="login-wrap">
+    <div class="login-bg"></div>
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="logo">R</div>
+        <div>
+          <h1>若依管理系统</h1>
+          <p>RuoYi Management System</p>
+        </div>
+      </div>
+      <form id="login-form" class="login-form" autocomplete="off">
+        <div class="field">
+          <span class="field-icon">👤</span>
+          <input type="text" id="username" placeholder="用户名" value="admin" />
+        </div>
+        <div class="field">
+          <span class="field-icon">🔒</span>
+          <input type="password" id="password" placeholder="密码" value="admin123" />
+        </div>
+        <div class="field field-code">
+          <span class="field-icon">🛡️</span>
+          <input type="text" id="captcha" placeholder="验证码" />
+          <canvas id="captcha-canvas" width="110" height="40" title="点击刷新"></canvas>
+        </div>
+        <label class="remember"><input type="checkbox" id="remember" checked /> 记住密码</label>
+        <button type="submit" class="login-btn">登 录</button>
+        <p class="login-tip">演示账号：admin / admin123　（流程已用本地 mock 数据打通）</p>
+      </form>
+    </div>
+    <div class="login-footer">Copyright © 2026 RuoYi. All Rights Reserved.</div>
+  </div>
+
+  <!-- 主框架 -->
+  <div id="app-view" class="app" style="display:none;">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <div class="logo">R</div>
+        <span class="brand-text">若依管理系统</span>
+      </div>
+      <nav class="menu" id="menu"></nav>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="hamburger" id="toggle-sidebar" title="折叠菜单">≡</button>
+          <div class="breadcrumb" id="breadcrumb"></div>
+        </div>
+        <div class="topbar-right">
+          <div class="tb-icon" title="全屏" id="btn-fullscreen">⛶</div>
+          <div class="tb-icon" title="消息">🔔<span class="badge">5</span></div>
+          <div class="tb-user" id="user-dropdown">
+            <img class="avatar" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><rect width='32' height='32' rx='16' fill='%231ab394'/><text x='16' y='21' font-size='14' fill='white' text-anchor='middle' font-family='sans-serif'>A</text></svg>" />
+            <span id="user-name">admin</span>
+            <span class="caret">▾</span>
+            <div class="dropdown" id="user-menu">
+              <div class="dropdown-item" data-action="profile">👤 个人中心</div>
+              <div class="dropdown-item" data-action="setting">⚙️ 布局设置</div>
+              <div class="dropdown-divider"></div>
+              <div class="dropdown-item" data-action="logout">🚪 退出登录</div>
+            </div>
+          </div>
+        </div>
+      </header>
+      <div class="tabs" id="tabs"></div>
+      <main class="content" id="content"></main>
+    </div>
+  </div>
+
+  <!-- 弹窗容器 -->
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+
+  <script src="js/app.js"></script>
+  <script src="js/business.js"></script>
+</body>
+</html>
